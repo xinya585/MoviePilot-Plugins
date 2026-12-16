@@ -2641,11 +2641,18 @@ class IYUUAutoSeed(_PluginBase):
             download_url, rest = __fill({
                 "id": seed.get("torrent_id"),
                 "uid": site.get("uid"),
-                "passkey": site.get("passkey"),
+                # v3 站点配置不单独保存 passkey，允许用 apikey 字段存放 passkey 作为回退
+                "passkey": site.get("passkey") or site.get("apikey"),
             })
             if rest:
                 logger.warn(f"当前站点的下载模板不支持，URL 转换失败：{seed}")
                 return None
+            # 模板要求 passkey 但本地未配置任何凭证（passkey/apikey 均空）时，
+            # 删空参数后会得到裸 id 链接，站点一律拒绝；回退详情页从带凭证的链接取种
+            if "passkey" in placeholders and not re.search(
+                    r"[?&]passkey=[^&\s]+", download_url, flags=re.IGNORECASE):
+                logger.info(f"{site.get('name')} 未配置 passkey/apikey，回退详情页取种：{seed.get('torrent_id')}")
+                return __page_torrent_url()
             download_url = re.sub(r"[&?](?:passkey|uid)=", "", download_url, flags=re.IGNORECASE)
             return urljoin(site.get('url') or "", download_url), True
         except Exception as e:
