@@ -145,6 +145,7 @@ class IYUUAutoSeed(_PluginBase):
         "//form[contains(@action, 'download.php?id=')]/@action",
         "//a[contains(@href, 'download.php?hash=')]/@href",
         "//a[contains(@href, 'download.php?id=')]/@href",
+        "//a[contains(@href, 'action=download')]/@href",
         "//a[@class='index'][contains(@href, '/dl/')]/@href",
     ]
     # 详情页候选种子最多尝试条数，避免同一页面反复下载
