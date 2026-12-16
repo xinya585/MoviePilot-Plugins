@@ -2654,7 +2654,8 @@ class IYUUAutoSeed(_PluginBase):
                     r"[?&]passkey=[^&\s]+", download_url, flags=re.IGNORECASE):
                 logger.info(f"{site.get('name')} 未配置 passkey/apikey，回退详情页取种：{seed.get('torrent_id')}")
                 return __page_torrent_url()
-            download_url = re.sub(r"[&?](?:passkey|uid)=", "", download_url, flags=re.IGNORECASE)
+            # 仅删除值为空的 passkey/uid 参数，有值的必须保留，避免凭证值粘连到相邻参数
+            download_url = re.sub(r"[&?](?:passkey|uid)=(?=&|$)", "", download_url, flags=re.IGNORECASE)
             return urljoin(site.get('url') or "", download_url), True
         except Exception as e:
             logger.warn(
@@ -2934,7 +2935,7 @@ class IYUUAutoSeed(_PluginBase):
                 if "{" in download_url:
                     return None
                 download_url = re.sub(r"([&?])hash=", r"\1downhash=", download_url, flags=re.IGNORECASE)
-                download_url = re.sub(r"[&?](?:uid|passkey)=", "", download_url, flags=re.IGNORECASE)
+                download_url = re.sub(r"[&?](?:uid|passkey)=(?=&|$)", "", download_url, flags=re.IGNORECASE)
                 return urljoin(f"{site_url}/", download_url)
         return None
 
