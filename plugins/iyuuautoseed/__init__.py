@@ -45,7 +45,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.36"
+    plugin_version = "2.37"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -82,6 +82,10 @@ class IYUUAutoSeed(_PluginBase):
     _api_bases = {}
     # 取种链接获取失败的具体原因，供上层打印可操作的排查指引
     _enclosure_error = ""
+    # 站点明确回「没有该ID的种子」或详情页 404：种子已删，无需复验
+    _seed_missing = False
+    # NexusPHP 删种占位页的标志文案，出现即判定该 tid 在站点已不存在
+    _missing_seed_marker = "没有该ID的种子"
     # 结构化凭据标记保留给取链接阶段使用，不再参与失败判定
     _enclosure_credential = None
     # 站点 API 侧表示凭据或权限不足的状态码，只用于取链接阶段的提示
@@ -2200,6 +2204,7 @@ class IYUUAutoSeed(_PluginBase):
                 return False
             self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"), reason,
                                          site_domain,
+                                         dead=self._seed_missing,
                                          context=self.__failure_context(seed, download_page))
             return False
         # 详情页可能返回多条候选，逐个下载并校验 info_hash，只有一致才继续添加
@@ -2453,6 +2458,7 @@ class IYUUAutoSeed(_PluginBase):
         template = base_url or ""
         self._enclosure_error = ""
         self._enclosure_credential = None
+        self._seed_missing = False
         if not template:
             logger.warn(f"未获取到站点 {site.get('name')} 的下载地址模板")
             self._enclosure_error = "未获取到站点的下载地址模板"
@@ -2485,7 +2491,28 @@ class IYUUAutoSeed(_PluginBase):
             """
             从详情页面取种，返回候选列表，由调用方逐个校验 info_hash
             """
-            return self.__get_torrent_urls_from_page(seed=seed, site=site), True
+            candidates = self.__get_torrent_urls_from_page(seed=seed, site=site)
+            # 详情页取不到候选时补一条 Cookie 直链：猫站/麒麟/彩虹岛/家园/憨憨 这类
+            # NexusPHP 站点用 Cookie 直接按 id 就能拿到种子，不必依赖详情页 xpath；
+            # id 已删时直链返回 404，失败原因能落到「删种」而不是笼统的未获取到链接
+            direct = __cookie_direct_url()
+            if direct and direct not in candidates:
+                candidates = [direct] + candidates
+            return candidates, True
+
+        def __cookie_direct_url() -> str:
+            """
+            模板为 download.php 形态时，按裸 id 拼一条带 Cookie 的直取链接
+
+            只用于取不到凭证或凭证参数需站点签名的场景；站点要凭证时这条会失败，
+            由后面的详情页候选接续，不会覆盖已有凭证链接。
+            """
+            if "download.php" not in template.lower():
+                return ""
+            torrent_id = str(seed.get("torrent_id") or "").strip()
+            if not torrent_id:
+                return ""
+            return urljoin(site.get('url') or "", f"download.php?id={torrent_id}")
 
         def __dedupe(bases: list) -> list:
             """
@@ -2988,6 +3015,10 @@ class IYUUAutoSeed(_PluginBase):
             ).get_res(url=page_url)
             if res is None or res.status_code not in (200, 500):
                 logger.error(f"获取种子下载链接失败，请求失败：{page_url}，{res.status_code if res else ''}")
+                if res is not None and res.status_code in (404, 410):
+                    # 详情页 404：站点明确没有这条种子，交给上层按删种处理
+                    self._seed_missing = True
+                    self._enclosure_error = f"站点详情页 404，种子已删除（tid={seed.get('torrent_id')}）"
                 return []
             if "charset=utf-8" in res.text or "charset=UTF-8" in res.text:
                 res.encoding = "UTF-8"
@@ -2995,6 +3026,12 @@ class IYUUAutoSeed(_PluginBase):
                 res.encoding = res.apparent_encoding
             if not res.text:
                 logger.warn(f"获取种子下载链接失败，页面内容为空：{page_url}")
+                return []
+            # NexusPHP 在种子被删时返回 200 的「没有该ID的种子」占位页，按删种处理
+            if self._missing_seed_marker and self._missing_seed_marker in res.text:
+                self._seed_missing = True
+                self._enclosure_error = f"站点返回「{self._missing_seed_marker}」，种子已删除（tid={seed.get('torrent_id')}）"
+                logger.info(f"{site.get('name')} 详情页提示种子不存在，按删种处理：{seed.get('torrent_id')}")
                 return []
             # 用 xpath 从页面里收集候选下载链接
             html = etree.HTML(res.text)
