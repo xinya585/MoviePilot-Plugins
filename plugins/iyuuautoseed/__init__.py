@@ -2683,12 +2683,37 @@ class IYUUAutoSeed(_PluginBase):
                 return __page_torrent_url()
             # 仅删除值为空的 passkey/uid 参数，有值的必须保留，避免凭证值粘连到相邻参数
             download_url = re.sub(r"[&?](?:passkey|uid)=(?=&|$)", "", download_url, flags=re.IGNORECASE)
-            return urljoin(site.get('url') or "", download_url), True
+            return self.__api_host_url(urljoin(site.get('url') or "", download_url), site), True
         except Exception as e:
             logger.warn(
                 f"{site.get('name')} URL 转换失败（{str(e)}）：site_url={site.get('url')}，"
                 f"base_url={base_url}，seed={seed}")
             return self.__get_torrent_urls_from_page(seed=seed, site=site), True
+
+    @classmethod
+    def __api_host_url(cls, url: str, site: dict) -> str:
+        """
+        把 /api/ 形态的取种链接换到站点 API 子域
+
+        M-Team 这类站点的取种接口只在 api 子域可用，网页域名对 /api 一律 403 并返回
+        SPA 或错误页，插件会把网页正文当种子而报「种子数据有误」。只改主机名，
+        路径与查询串（含站点签名）原样保留。
+
+        :param url: 已拼好的取种链接
+        :param site: MoviePilot 维护的站点信息，需包含 domain 或 url
+        :return: 需要换主机时返回 api 子域链接，否则原样返回
+        """
+        parsed = urlparse(url or "")
+        if not parsed.path.lower().startswith("/api/"):
+            return url
+        registered = cls.__registered_domain(site.get("domain") or site.get("url") or "")
+        host = (parsed.hostname or "").lower()
+        if not registered or not host or host == f"api.{registered}":
+            return url
+        netloc = f"api.{registered}"
+        if parsed.port:
+            netloc = f"{netloc}:{parsed.port}"
+        return parsed._replace(netloc=netloc).geturl()
 
     def __api_base(self, host: Any, sid: Any = None) -> str:
         """
