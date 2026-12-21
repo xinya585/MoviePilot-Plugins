@@ -14,6 +14,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from lxml import etree
 from ruamel.yaml import CommentedMap
+from torrentool.api import Torrent
 
 from app.core.config import settings
 from app.core.event import eventmanager
@@ -45,7 +46,7 @@ class IYUUAutoSeed(_PluginBase):
     # 插件图标
     plugin_icon = "IYUU.png"
     # 插件版本
-    plugin_version = "2.37"
+    plugin_version = "2.39"
     # 插件作者
     plugin_author = "jxxghp,CKun"
     # 作者主页
@@ -148,8 +149,8 @@ class IYUUAutoSeed(_PluginBase):
     _torrent_xpaths = [
         "//form[contains(@action, 'download.php?id=')]/@action",
         "//a[contains(@href, 'download.php?hash=')]/@href",
-        "//a[contains(@href, 'download.php?id=')]/@href",
         "//a[contains(@href, 'action=download')]/@href",
+        "//a[contains(@href, 'download.php?id=')]/@href",
         "//a[@class='index'][contains(@href, '/dl/')]/@href",
     ]
     # 详情页候选种子最多尝试条数，避免同一页面反复下载
@@ -232,6 +233,11 @@ class IYUUAutoSeed(_PluginBase):
                 logger.warning(f"辅种体积配置无效：{config.get('size')}，按不限制处理")
                 self._size = 0
             self._clearcache = config.get("clearcache")
+            # IYUU 接口配额耗尽后的暂停截止时间，跨重启保留，避免每分钟反复撞 429
+            try:
+                self._iyuu_pause_until = float(config.get("iyuu_pause_until") or 0)
+            except (TypeError, ValueError):
+                self._iyuu_pause_until = 0.0
             self._permanent_error_caches = (
                 {} if self._clearcache
                 else self.__load_seed_cache(config.get("permanent_error_caches"))
@@ -825,6 +831,7 @@ class IYUUAutoSeed(_PluginBase):
             "success_caches": self._success_caches,
             "error_caches": self._error_caches,
             "permanent_error_caches": self._permanent_error_caches,
+            "iyuu_pause_until": float(getattr(self, "_iyuu_pause_until", 0) or 0),
         })
 
     def __persist_cache(self, force: bool = False) -> None:
@@ -1521,6 +1528,11 @@ class IYUUAutoSeed(_PluginBase):
         services = self.service_infos
         if not services:
             return
+        if self.__iyuu_paused():
+            # 配额耗尽后的暂停期内直接返回，既不请求接口也不刷“开始辅种任务”
+            remain = int((float(self._iyuu_pause_until) - time.time()) // 60) + 1
+            logger.info(f"IYUU 配额暂停中，本轮跳过（约 {remain} 分钟后恢复）...")
+            return
         logger.info("开始辅种任务 ...")
         # 站点清单每次任务重拉，IYUU 更新站点地址后无需重载插件
         self.iyuu_helper.reset_sites()
@@ -1642,7 +1654,8 @@ class IYUUAutoSeed(_PluginBase):
                 # 失败过的排到队尾，限额小的站点也能先轮到新种子，避免同一批永远占前面
                 hash_strs.sort(key=lambda item: 1 if self._permanent_error_caches.get(item["hash"]) else 0)
                 logger.info(f"总共需要辅种的种子数：{len(hash_strs)}")
-                # 分组处理，减少 IYUU API 请求次数
+                # 分组处理，减少 IYUU API 请求次数；IYUU 每日配额只有 500 次，
+                # 分片过小会让一次全量扫描就吃掉大半额度
                 chunk_size = 200
                 for i in range(0, len(hash_strs), chunk_size):
                     if self._iyuu_aborted:
@@ -1802,6 +1815,38 @@ class IYUUAutoSeed(_PluginBase):
             logger.info(f"下载器 {downloader} 中没有需要检查的校验任务，清空待处理列表 ...")
             self._recheck_torrents[downloader] = []
 
+    def __iyuu_quota_exhausted(self, code: Optional[Union[int, str]], msg: Optional[str]) -> bool:
+        """
+        判断 IYUU 失败是否属于每日请求配额耗尽
+
+        接口按令牌限 500 次/86400 秒，打满后固定回 429 并附「时间窗口内的次数已耗尽」。
+        这类失败重试不会自愈，继续每分钟请求只会刷日志、拖慢其它下载器。
+
+        :param code: 接口返回的业务码或 HTTP 状态码
+        :param msg: 接口返回的错误信息
+        :return: True 表示配额已耗尽，应暂停请求
+        """
+        text = str(msg or "")
+        if code == 429 or str(code) == "429" or "状态码：429" in text:
+            return True
+        return "次数" in text and ("耗尽" in text or "已用完" in text or "上限" in text)
+
+    def __iyuu_paused(self) -> bool:
+        """配额耗尽后的暂停期内不再请求 IYUU 接口"""
+        return float(getattr(self, "_iyuu_pause_until", 0) or 0) > time.time()
+
+    def __pause_iyuu(self, seconds: float) -> None:
+        """
+        记录 IYUU 暂停截止时间并落盘，重启后不再立刻重打接口
+        """
+        until = time.time() + max(float(seconds), 60)
+        if until <= float(getattr(self, "_iyuu_pause_until", 0) or 0):
+            return
+        self._iyuu_pause_until = until
+        minutes = int((until - time.time()) // 60)
+        logger.warning(f"IYUU 请求配额已耗尽（500 次/24 小时），暂停 {minutes} 分钟后再试")
+        self.__persist_cache(force=True)
+
     def __iyuu_recoverable(self, code: Optional[Union[int, str]], msg: Optional[str]) -> bool:
         """
         判断 IYUU 接口失败是否属于可恢复抖动
@@ -1867,6 +1912,12 @@ class IYUUAutoSeed(_PluginBase):
                 logger.error(f"IYUU 未返回可辅种数据或无权限，本轮中止（官方语义视为错误）：{msg}")
                 self._iyuu_aborted = True
                 self._abort_reason = "empty"
+            elif self.__iyuu_quota_exhausted(code, msg):
+                # 配额耗尽会持续到下一个 24 小时窗口，本轮中止并暂停一段时间，别继续每分钟重打
+                logger.error(f"IYUU 每日请求配额已耗尽，本轮辅种中止：{msg}")
+                self.__pause_iyuu(3600)
+                self._iyuu_aborted = True
+                self._abort_reason = "quota"
             elif self.__iyuu_recoverable(code, msg):
                 # 时间戳过期与读超时属于可恢复抖动：跳过本批，下一批继续
                 pass
@@ -1891,6 +1942,7 @@ class IYUUAutoSeed(_PluginBase):
             # 本次辅种成功的种子
             success_torrents = []
 
+            source_files = None
             for seed in seed_torrents:
                 if not seed:
                     continue
@@ -1909,9 +1961,21 @@ class IYUUAutoSeed(_PluginBase):
                     logger.debug(f"种子 {seed.get('info_hash')} 辅种失败且暂不重试，跳过 ...")
                     self.__skip("等待重试")
                     continue
-                # 添加任务 如果配置了主辅分离使用辅种下载器
+                # 同一原种只查一次。主辅分离时文件清单必须从原下载器读取。
+                target = auto_service or service
+                if self._reuse_save_path and service.type == target.type == "qbittorrent" and source_files is None:
+                    try:
+                        files = service.instance.get_files(current_hash)
+                        source_files = {f["name"]: f["size"] for f in files or []}
+                    except Exception as err:
+                        logger.warning(f"读取原种 {current_hash} 文件清单失败：{err}")
+                        source_files = {}
+                    if not source_files:
+                        self.__skip("原种文件清单不可用")
+                        break
                 success = self.__download_torrent(seed=seed,
-                                                  service=auto_service or service,
+                                                  service=target,
+                                                  source_files=source_files,
                                                   save_path=save_paths.get(current_hash),
                                                   save_category=save_category.get(current_hash))
                 if success:
@@ -2099,7 +2163,8 @@ class IYUUAutoSeed(_PluginBase):
         except Exception as err:
             logger.debug(f"{name} 移除临时标签失败：{err}")
 
-    def __download_torrent(self, seed: dict, service: ServiceInfo, save_path: str, save_category: str):
+    def __download_torrent(self, seed: dict, service: ServiceInfo, save_path: str, save_category: str,
+                           source_files: Optional[Dict[str, int]] = None):
         """
         下载种子
         torrent: {
@@ -2203,8 +2268,7 @@ class IYUUAutoSeed(_PluginBase):
                                f"（{note}），本轮跳过该站剩余候选，不判失效")
                 return False
             self.__register_seed_failure(seed.get("info_hash"), site_info.get("name"), reason,
-                                         site_domain,
-                                         dead=self._seed_missing,
+                                         site_domain, dead=self._seed_missing,
                                          context=self.__failure_context(seed, download_page))
             return False
         # 详情页可能返回多条候选，逐个下载并校验 info_hash，只有一致才继续添加
@@ -2276,6 +2340,22 @@ class IYUUAutoSeed(_PluginBase):
                                          context=self.__failure_context(
                                              seed, candidate_urls[-1] if candidate_urls else ""))
             return False
+        # 核对最终提交的种子（包括站点重打包的候选）。允许单集复用整季的子集，
+        # 但每个文件都必须能按完整相对路径和字节数匹配；内容仍交给 qB 校验。
+        if source_files is not None:
+            try:
+                candidate_files = Torrent.from_string(content).files
+                matches = candidate_files and all(
+                    source_files.get(f.name.replace(os.sep, "/")) == f.length for f in candidate_files
+                )
+            except Exception as err:
+                logger.warning(f"解析辅种 {target_hash} 文件清单失败：{err}")
+                matches = False
+            if not matches:
+                logger.info(f"辅种 {target_hash} 文件清单与原种不匹配，跳过本次添加")
+                self.__skip("辅种文件清单不匹配")
+                return False
+
         # 添加下载，辅种任务默认暂停
         logger.info(f"{site_info.get('name')} 开始添加下载任务，种子：{seed.get('torrent_id')} ...")
         download_id, added = self.__download(service=service,
@@ -2458,6 +2538,7 @@ class IYUUAutoSeed(_PluginBase):
         template = base_url or ""
         self._enclosure_error = ""
         self._enclosure_credential = None
+        # 每个种子重新判定，避免上一个种子的删种结论漏到下一个
         self._seed_missing = False
         if not template:
             logger.warn(f"未获取到站点 {site.get('name')} 的下载地址模板")
@@ -2690,8 +2771,7 @@ class IYUUAutoSeed(_PluginBase):
                 f"base_url={base_url}，seed={seed}")
             return self.__get_torrent_urls_from_page(seed=seed, site=site), True
 
-    @classmethod
-    def __api_host_url(cls, url: str, site: dict) -> str:
+    def __api_host_url(self, url: str, site: dict) -> str:
         """
         把 /api/ 形态的取种链接换到站点 API 子域
 
@@ -2706,7 +2786,7 @@ class IYUUAutoSeed(_PluginBase):
         parsed = urlparse(url or "")
         if not parsed.path.lower().startswith("/api/"):
             return url
-        registered = cls.__registered_domain(site.get("domain") or site.get("url") or "")
+        registered = self.__registered_domain(site.get("domain") or site.get("url") or "")
         host = (parsed.hostname or "").lower()
         if not registered or not host or host == f"api.{registered}":
             return url
@@ -3039,11 +3119,11 @@ class IYUUAutoSeed(_PluginBase):
                 proxies=settings.PROXY if site.get("proxy") else None
             ).get_res(url=page_url)
             if res is None or res.status_code not in (200, 500):
-                logger.error(f"获取种子下载链接失败，请求失败：{page_url}，{res.status_code if res else ''}")
                 if res is not None and res.status_code in (404, 410):
                     # 详情页 404：站点明确没有这条种子，交给上层按删种处理
                     self._seed_missing = True
                     self._enclosure_error = f"站点详情页 404，种子已删除（tid={seed.get('torrent_id')}）"
+                logger.error(f"获取种子下载链接失败，请求失败：{page_url}，{res.status_code if res else ''}")
                 return []
             if "charset=utf-8" in res.text or "charset=UTF-8" in res.text:
                 res.encoding = "UTF-8"
